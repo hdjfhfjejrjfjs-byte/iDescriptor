@@ -448,12 +448,16 @@ def cmd_finalize(args: argparse.Namespace) -> int:
 
     main_dst = app_path / "Contents/MacOS/iDescriptor"
 
+    active_cfg_path = app_path.parent / ".active_config"
+    config_name = env_data.get("config_name", "")
+
     # Fast path for QML-only content edits in Debug: if Qt/QML imports, the
     # staged Rust binary, and every nested Mach-O in Contents/Frameworks &
     # PlugIns are unchanged, skip binary copy and codesign completely.
     if (
         not need_full_qt
         and main_dst.is_file()
+        and (not config_name or (active_cfg_path.is_file() and active_cfg_path.read_text(encoding="utf-8").strip() == config_name))
         and bin_sig_path.is_file()
         and bin_sig_path.read_text(encoding="utf-8").strip() == current_bin_sig
         and sign_cache_path.is_file()
@@ -490,6 +494,8 @@ def cmd_finalize(args: argparse.Namespace) -> int:
 
     run_checked(["codesign", "--verify", "--deep", "--strict", str(app_path)])
     bin_sig_path.write_text(current_bin_sig + "\n", encoding="utf-8")
+    if config_name:
+        active_cfg_path.write_text(config_name + "\n", encoding="utf-8")
 
     stamp = Path(args.stamp)
     stamp.parent.mkdir(parents=True, exist_ok=True)

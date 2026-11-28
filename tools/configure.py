@@ -249,6 +249,7 @@ def emit_config(root: Path, config_name: str, tc: dict, is_regen: bool) -> None:
             cargo_env["RUSTC_WRAPPER"] = tc["sccache_bin"]
 
     env_payload = dict(tc)
+    env_payload["config_name"] = config_name
     env_payload["cargo_env"] = cargo_env
     env_file = out_dir / "toolchain.env"
     write_if_different(env_file, json.dumps(env_payload, indent=2, sort_keys=True) + "\n")
@@ -412,7 +413,9 @@ def emit_config(root: Path, config_name: str, tc: dict, is_regen: bool) -> None:
     lines.append("")
     stamp_esc = ninja_escape(str(app_stamp))
     finalize_inputs = [bin_esc, *bundle_assets, *ui_qml_files, "$env_file", "$root/tools/bundle_macos.py"]
-    lines.append(f"build {stamp_esc}: finalize_bundle | {' '.join(finalize_inputs)}")
+    lines.append(
+        f"build {stamp_esc} | {app_esc}/Contents/MacOS/iDescriptor: finalize_bundle | {' '.join(finalize_inputs)}"
+    )
     lines.append(f"build app: phony {stamp_esc}")
     lines.append(f"build bin: phony {bin_esc}")
     dmg_esc = ninja_escape(str(dmg_path))
