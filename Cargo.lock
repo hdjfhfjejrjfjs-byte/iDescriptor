@@ -2314,9 +2314,9 @@ dependencies = [
  "base64 0.22.1",
  "bytemuck",
  "chrono",
+ "cmake",
  "const_format",
  "cpp",
- "cpp_build",
  "cstr",
  "dbus",
  "dbus-tokio",
@@ -2330,6 +2330,7 @@ dependencies = [
  "gstreamer-app",
  "hex",
  "http-range-header",
+ "idescriptor-cpp-build",
  "idevice 0.1.68",
  "ifuse",
  "image",
@@ -2380,6 +2381,18 @@ dependencies = [
  "zeroize",
  "zip 8.6.0",
  "zupdater",
+]
+
+[[package]]
+name = "idescriptor-cpp-build"
+version = "0.5.11"
+dependencies = [
+ "cc",
+ "cpp_common",
+ "proc-macro2",
+ "regex",
+ "syn 2.0.117",
+ "unicode-xid",
 ]
 
 [[package]]

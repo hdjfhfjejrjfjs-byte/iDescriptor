@@ -6,37 +6,151 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn emit_source_watch_paths(manifest_dir: &Path) {
+    let source_dir = manifest_dir.join("src");
+    for entry in walkdir::WalkDir::new(&source_dir) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let extension = entry.path().extension().and_then(|ext| ext.to_str());
+        let is_cpp_source = matches!(
+            extension,
+            Some("c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp")
+        );
+        if !is_cpp_source {
+            if extension != Some("rs") {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            if !source.contains("cpp!") && !source.contains("cpp_class!") {
+                continue;
+            }
+        }
+        println!("cargo:rerun-if-changed={}", entry.path().display());
+    }
+}
+
+fn collect_cpp_dependencies(manifest_dir: &Path) -> Vec<PathBuf> {
+    let mut dependencies = Vec::new();
+    let source_dir = manifest_dir.join("src");
+    for entry in walkdir::WalkDir::new(&source_dir) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let extension = entry.path().extension().and_then(|ext| ext.to_str());
+        if matches!(
+            extension,
+            Some("c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp")
+        ) {
+            dependencies.push(entry.path().to_path_buf());
+        }
+    }
+    dependencies
+}
+
+fn build_generated_cpp_with_ninja(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    config: &mut cpp_build::Config,
+    cpp_flags: &[String],
+) {
+    let generated_path = out_dir.join("rust_cpp/cpp_closures.cpp");
+    let generated = cpp_build::generate_to(manifest_dir.join("src/main.rs"), &generated_path)
+        .unwrap_or_else(|err| panic!("failed to generate rust-cpp source: {err}"));
+
+    let dependencies_path = out_dir.join("rust_cpp/CMakeDeps.txt");
+    let dependencies = collect_cpp_dependencies(manifest_dir);
+    let dependencies_text = dependencies
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&dependencies_path, dependencies_text)
+        .unwrap_or_else(|err| panic!("failed to write {}: {err}", dependencies_path.display()));
+
+    // Keep the exact rust-cpp compile configuration in the normal cc backend
+    // as well. It ensures flag support probing and include validation remain
+    // identical if the Ninja backend has to be disabled for diagnosis.
+    config.include(manifest_dir);
+
+    let mut cmake = cmake::Config::new(manifest_dir.join("native/cpp"));
+    cmake
+        .generator("Ninja")
+        .build_target("rust_cpp_generated")
+        .always_configure(true)
+        .define("CMAKE_BUILD_TYPE", "None")
+        .define("IDESCRIPTOR_CPP_SOURCE", &generated.path)
+        .define("IDESCRIPTOR_CPP_OUTPUT", out_dir)
+        .define("IDESCRIPTOR_CPP_DEPENDS_FILE", &dependencies_path);
+
+    for flag in cpp_flags {
+        cmake.cxxflag(flag);
+    }
+    if let Ok(sccache) = env::var("IDESCRIPTOR_SCCACHE") {
+        if !sccache.is_empty() {
+            cmake.define("IDESCRIPTOR_SCCACHE", sccache);
+        }
+    }
+    if let Ok(sdkroot) = env::var("SDKROOT") {
+        cmake.env("SDKROOT", sdkroot);
+    }
+
+    let destination = cmake.build();
+    let library = out_dir.join("librust_cpp_generated.a");
+    if !library.is_file() {
+        panic!(
+            "CMake/Ninja did not produce {} (cmake output: {})",
+            library.display(),
+            destination.display()
+        );
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=rust_cpp_generated");
+    println!("cargo:rustc-link-lib=c++");
+    if generated.changed {
+        println!("cargo:warning=regenerated rust-cpp translation unit");
+    }
+}
+
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let ninja_cpp = env::var("IDESCRIPTOR_CPP_BACKEND").as_deref() == Ok("ninja");
 
-    println!("cargo:rerun-if-changed=src/native.rs");
-    println!("cargo:rerun-if-changed=src/screen_mirroring/mod.rs");
-    println!("cargo:rerun-if-changed=src/media_decoder.rs");
-    println!("cargo:rerun-if-changed=src/status_window_controller.rs");
-    println!("cargo:rerun-if-changed=src/system_appearance.rs");
-    println!("cargo:rerun-if-env-changed=IDESCRIPTOR_PACKAGE_MANAGER_MESSAGE");
-
-    println!("cargo:rerun-if-changed=src/live_reload.cpp");
-
+    emit_source_watch_paths(&manifest_dir);
+    for variable in [
+        "IDESCRIPTOR_CPP_BACKEND",
+        "IDESCRIPTOR_SCCACHE",
+        "IDESCRIPTOR_PACKAGE_MANAGER_MESSAGE",
+        "SDKROOT",
+        "QMAKE",
+        "CMAKE_PREFIX_PATH",
+        "PKG_CONFIG_PATH",
+        "CXX",
+        "CXXFLAGS",
+        "MACOSX_DEPLOYMENT_TARGET",
+    ] {
+        println!("cargo:rerun-if-env-changed={variable}");
+    }
     println!("cargo:rerun-if-changed=packaging/shared/resources/app-icon/icon.ico");
     println!("cargo:rerun-if-changed=packaging/shared/resources/app-icon/icon.png");
     println!("cargo:rerun-if-changed=packaging/windows/idescriptor.rc");
+    println!("cargo:rerun-if-changed=native/cpp/CMakeLists.txt");
 
     let qt_include_path = env::var("DEP_QT_INCLUDE_PATH").unwrap();
     let qt_library_path = env::var("DEP_QT_LIBRARY_PATH").unwrap();
-
     let qt_version = env::var("DEP_QT_VERSION").unwrap();
     let flatpak_build = env::var_os("CARGO_FEATURE_FLATPAK").is_some();
-
-    //TODO
-    // if target_os == "linux" {
-    //     let linker_dir = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("scripts");
-    //     println!(
-    //         "cargo:rustc-link-arg-bin=idescriptor=-B{}",
-    //         linker_dir.display()
-    //     );
-    //     println!("cargo:rustc-link-arg-bin=idescriptor=-fuse-ld=lld");
-    // }
 
     // compile_translations(&qt_library_path);
 
@@ -44,76 +158,98 @@ fn main() {
     // cpp_build — scans the crate root and compiles its cpp! macro modules
     // ------------------------------------------------------------------
     let mut config = cpp_build::Config::new();
+    let mut cpp_flags: Vec<String> = Vec::new();
     if target_os == "macos" {
         config.flag("-fblocks");
-        println!("cargo:rerun-if-changed=src/developer_images/native.rs");
+        cpp_flags.push("-fblocks".to_owned());
     }
     // GCC 16 diagnoses a SFINAE pattern used by the Qt headers. This is
     // third-party compatibility noise, so suppress it only when supported.
     config.flag_if_supported("-Wno-sfinae-incomplete");
 
-    for f in env::var("DEP_QT_COMPILE_FLAGS")
+    for flag in env::var("DEP_QT_COMPILE_FLAGS")
         .unwrap()
         .split_terminator(';')
     {
-        config.flag(f);
+        if flag.is_empty() {
+            continue;
+        }
+        config.flag(flag);
+        cpp_flags.push(flag.to_owned());
     }
 
-    let mut public_include = |name: &str| {
+    for name in [
+        "QtCore",
+        "QtGui",
+        "QtQuick",
+        "QtQml",
+        "QtQuickControls2",
+        "QtWidgets",
+    ] {
         if target_os == "macos" {
-            config.include(format!("{}/{}.framework/Headers/", qt_library_path, name));
+            let path = format!("{}/{}.framework/Headers/", qt_library_path, name);
+            config.include(&path);
+            cpp_flags.push(format!("-I{path}"));
         }
-        config.include(format!("{}/{}", qt_include_path, name));
-    };
-    public_include("QtCore");
-    public_include("QtGui");
-    public_include("QtQuick");
-    public_include("QtQml");
-    public_include("QtQuickControls2");
-    public_include("QtWidgets");
+        let path = format!("{}/{}", qt_include_path, name);
+        config.include(&path);
+        cpp_flags.push(format!("-I{path}"));
+    }
     if target_os == "linux" && flatpak_build {
         config.define("IDESCRIPTOR_FLATPAK", None);
     }
 
-    let mut private_include = |name: &str| {
+    for name in ["QtCore", "QtQuick", "QtQml"] {
         if target_os == "macos" {
-            config.include(format!(
+            let framework_version = format!(
                 "{}/{}.framework/Headers/{}",
                 qt_library_path, name, qt_version
-            ));
-            config.include(format!(
+            );
+            let framework_name_version = format!(
                 "{}/{}.framework/Headers/{}/{}",
                 qt_library_path, name, qt_version, name
-            ));
+            );
+            config.include(&framework_version);
+            config.include(&framework_name_version);
+            cpp_flags.push(format!("-I{framework_version}"));
+            cpp_flags.push(format!("-I{framework_name_version}"));
         }
-        config
-            .include(format!("{}/{}/{}", qt_include_path, name, qt_version))
-            .include(format!(
-                "{}/{}/{}/{}",
-                qt_include_path, name, qt_version, name
-            ));
-    };
-    private_include("QtCore");
-    private_include("QtQuick");
-    private_include("QtQml");
+        let versioned = format!("{}/{}/{}", qt_include_path, name, qt_version);
+        let name_versioned = format!("{}/{}/{}/{}", qt_include_path, name, qt_version, name);
+        config.include(&versioned);
+        config.include(&name_versioned);
+        cpp_flags.push(format!("-I{versioned}"));
+        cpp_flags.push(format!("-I{name_versioned}"));
+    }
 
-    let mut add_pkg_includes = |pkg: &str| {
+    for pkg in [
+        "gstreamer-1.0",
+        "gstreamer-app-1.0",
+        "gstreamer-video-1.0",
+        "gstreamer-audio-1.0",
+        "glib-2.0",
+        "gobject-2.0",
+    ] {
         if let Ok(lib) = pkg_config::Config::new().cargo_metadata(false).probe(pkg) {
-            for p in lib.include_paths {
-                config.include(p);
+            for path in lib.include_paths {
+                config.include(&path);
+                cpp_flags.push(format!("-I{}", path.display()));
             }
         }
-    };
-    add_pkg_includes("gstreamer-1.0");
-    add_pkg_includes("gstreamer-app-1.0");
-    add_pkg_includes("gstreamer-video-1.0");
-    add_pkg_includes("gstreamer-audio-1.0");
-    add_pkg_includes("glib-2.0");
-    add_pkg_includes("gobject-2.0");
+    }
 
     if target_os == "macos" {
-        config.flag(&format!("-F{}", qt_library_path));
+        let framework_flag = format!("-F{}", qt_library_path);
+        config.flag(&framework_flag);
+        cpp_flags.push(framework_flag);
     }
+    config.include(&qt_include_path);
+    cpp_flags.push(format!("-I{qt_include_path}"));
+    cpp_flags.push(format!("-I{}", manifest_dir.display()));
+    if let Ok(opt_level) = env::var("OPT_LEVEL") {
+        cpp_flags.push(format!("-O{opt_level}"));
+    }
+    cpp_flags.push("-fno-lto".to_owned());
 
     if let Ok(time) = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH)
     {
@@ -127,7 +263,7 @@ fn main() {
         // llvm-rc compiles a preprocessed copy of the resource script from OUT_DIR,
         // so relative payload paths do not resolve consistently with windres. Pass
         // the icon as an absolute, forward-slash path that both compilers accept.
-        let icon_path = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap())
+        let icon_path = manifest_dir
             .join("packaging/shared/resources/app-icon/icon.ico")
             .to_string_lossy()
             .replace('\\', "/");
@@ -141,7 +277,14 @@ fn main() {
         .expect("failed to compile Windows executable resources");
     }
 
-    config.include(&qt_include_path).build("src/main.rs");
+    if ninja_cpp {
+        if target_os != "macos" {
+            panic!("IDESCRIPTOR_CPP_BACKEND=ninja is currently supported on macOS only");
+        }
+        build_generated_cpp_with_ninja(&manifest_dir, &out_dir, &mut config, &cpp_flags);
+    } else {
+        config.include(&qt_include_path).build("src/main.rs");
+    }
 
     pkg_config::Config::new().probe("glib-2.0").unwrap();
     pkg_config::Config::new().probe("gobject-2.0").unwrap();

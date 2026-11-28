@@ -119,23 +119,10 @@ async fn read_fs_albums(afc: Arc<Mutex<AfcClient>>) -> anyhow::Result<Vec<Galler
         file_names.retain(|name| name != "." && name != ".." && is_previewable_media_file(name));
         // file_names.sort();
 
-        let mut paths = Vec::new();
-        for file_name in &file_names {
-            let file_path = format!("{}/{}", folder_path, file_name);
-            paths.push(file_path);
-            break;
-            // match afc.get_file_info(&file_path).await {
-            //     Ok(info) if info.st_ifmt != "S_IFDIR" => paths.push(file_path),
-            //     Ok(_) => {}
-            //     Err(e) => {
-            //         println!("Skipping DCIM file {}: {}", file_path, e);
-            //     }
-            // }
-        }
-
-        if paths.is_empty() {
+        let Some(first_file_name) = file_names.first() else {
             continue;
-        }
+        };
+        let preview_path = format!("{}/{}", folder_path, first_file_name);
 
         let Some(album_id) = apple_dcim_folder_id(&folder_name) else {
             continue;
@@ -144,7 +131,7 @@ async fn read_fs_albums(afc: Arc<Mutex<AfcClient>>) -> anyhow::Result<Vec<Galler
             id: album_id,
             name: folder_name,
             item_count: file_names.len() as i32,
-            preview_path: paths[0].clone(),
+            preview_path,
         });
     }
 

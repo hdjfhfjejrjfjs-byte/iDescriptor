@@ -1,0 +1,25 @@
+[package]
+name = "idescriptor-cpp-build"
+version = "0.5.11"
+edition = "2021"
+rust-version = "1.71"
+description = "Local rust-cpp generator adapter for iDescriptor's Ninja build"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mystor/rust-cpp"
+publish = false
+
+[features]
+docs-only = []
+parallel = ["cc/parallel"]
+
+[lib]
+name = "idescriptor_cpp_build"
+path = "src/lib.rs"
+
+[dependencies]
+cc = "1.0.38"
+cpp_common = "=0.5.11"
+proc-macro2 = "1.0"
+regex = "1"
+syn = { version = "2.0", features = ["full", "visit"] }
+unicode-xid = "0.2"

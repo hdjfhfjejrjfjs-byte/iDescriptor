@@ -14,6 +14,8 @@ STATIC_QT_ROOT="${ROOT}/.cache/macos-static/qt6"
 STATIC_QT_MARKER="${STATIC_QT_ROOT}/.build-info"
 BREW_PREFIX=""
 GST_QML6_PLUGIN=""
+BREW_FORMULAE_VERSIONS=""
+BREW_FORMULAE_LOADED=0
 
 QT_FORMULAE=(
     qtbase
@@ -32,6 +34,39 @@ QT_FORMULAE=(
 log() { printf 'build.sh: %s\n' "$*"; }
 die() { printf 'build.sh: %s\n' "$*" >&2; exit 1; }
 
+# A deployment owns a fixed staging directory. Two concurrent builds would
+# otherwise delete each other's staged files halfway through macdeployqt.
+BUILD_LOCK_DIR="${TMPDIR:-/tmp}/idescriptor-build-$(printf '%s' "${ROOT}" | cksum | awk '{print $1}').lock"
+acquire_build_lock() {
+    local owner
+    if mkdir "${BUILD_LOCK_DIR}" 2>/dev/null; then
+        printf '%s\n' "$$" > "${BUILD_LOCK_DIR}/pid"
+        export IDESCRIPTOR_BUILD_LOCK="${BUILD_LOCK_DIR}"
+        return 0
+    fi
+    owner="$(cat "${BUILD_LOCK_DIR}/pid" 2>/dev/null || true)"
+    if [[ "${owner}" =~ ^[0-9]+$ ]] && kill -0 "${owner}" 2>/dev/null; then
+        die "another build is already running (pid ${owner}, lock ${BUILD_LOCK_DIR})"
+    fi
+    log "removing stale build lock (${BUILD_LOCK_DIR})"
+    rm -rf "${BUILD_LOCK_DIR}"
+    if ! mkdir "${BUILD_LOCK_DIR}" 2>/dev/null; then
+        die "could not acquire build lock ${BUILD_LOCK_DIR}"
+    fi
+    printf '%s\n' "$$" > "${BUILD_LOCK_DIR}/pid"
+    export IDESCRIPTOR_BUILD_LOCK="${BUILD_LOCK_DIR}"
+}
+cleanup_build_lock() {
+    if [[ -n "${IDESCRIPTOR_BUILD_LOCK:-}" ]]; then
+        rm -rf "${IDESCRIPTOR_BUILD_LOCK}"
+    fi
+}
+trap cleanup_build_lock EXIT HUP INT TERM
+acquire_build_lock
+
+PACKAGE_NAME="$(awk -F'"' '/^name = "/ { print $2; exit }' Cargo.toml)"
+[[ -n "${PACKAGE_NAME}" ]] || die "failed to read package name from Cargo.toml"
+
 prepend_path() {
     local dir="$1"
     [[ -d "${dir}" ]] || return 0
@@ -39,6 +74,30 @@ prepend_path() {
         *":${dir}:"*) ;;
         *) export PATH="${dir}:${PATH}" ;;
     esac
+}
+
+# Join a colon-separated path list once, keeping the first occurrence of each
+# entry. A stable value keeps Cargo from re-running dependency build scripts
+# that declare rerun-if-env-changed for PKG_CONFIG_PATH/CMAKE_PREFIX_PATH.
+dedup_path_list() {
+    local input="$1" out="" item
+    local IFS=':'
+    for item in ${input}; do
+        [[ -n "${item}" ]] || continue
+        case ":${out}:" in
+            *":${item}:"*) continue ;;
+        esac
+        out="${out:+${out}:}${item}"
+    done
+    printf '%s\n' "${out}"
+}
+
+formula_prefix() {
+    if [[ -n "${BREW_PREFIX}" ]]; then
+        printf '%s/opt/%s\n' "${BREW_PREFIX}" "$1"
+    else
+        brew --prefix "$1"
+    fi
 }
 
 canonical_formula() {
@@ -79,7 +138,16 @@ ensure_xcode() {
 
 ensure_submodules() {
     [[ -f "${ROOT}/.gitmodules" ]] || return 0
+    git -C "${ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
     # lib/idevice-rs is a submodule and Cargo.toml patches `idevice` to it.
+    # Only initialize/clone when a submodule is missing ('-'), at a different
+    # commit than the index records ('+'), or conflicted ('U'); an initialized
+    # tree at the pinned revision needs no work.
+    local status
+    status="$(git -C "${ROOT}" submodule status --recursive 2>/dev/null || true)"
+    if [[ -z "${status}" ]] || ! grep -q '^[-+U]' <<<"${status}"; then
+        return 0
+    fi
     git -C "${ROOT}" submodule update --init --recursive
 }
 
@@ -111,8 +179,18 @@ ensure_homebrew() {
     die "Homebrew is required (https://brew.sh). Install it, then re-run ./build.sh"
 }
 
+# Homebrew starts Ruby for every invocation; fetch the installed set once and
+# answer all membership checks from memory.
+load_brew_formulae() {
+    if [[ "${BREW_FORMULAE_LOADED}" -eq 0 ]]; then
+        BREW_FORMULAE_VERSIONS="$(brew list --formula --versions 2>/dev/null || true)"
+        BREW_FORMULAE_LOADED=1
+    fi
+}
+
 formula_installed() {
-    brew list --formula --versions "$1" >/dev/null 2>&1
+    load_brew_formulae
+    awk -v formula="$1" '$1 == formula { found = 1 } END { exit(found ? 0 : 1) }' <<<"${BREW_FORMULAE_VERSIONS}"
 }
 
 ensure_brew_deps() {
@@ -120,6 +198,7 @@ ensure_brew_deps() {
         autoconf
         automake
         cmake
+        create-dmg
         ninja
         pkgconf
         openssl@3
@@ -129,7 +208,9 @@ ensure_brew_deps() {
         meson
         gstreamer
         jpeg-xl
+        sccache
         sqlite
+        unicorn
         "${QT_FORMULAE[@]}"
     )
     local -a missing=()
@@ -150,7 +231,7 @@ ensure_brew_deps() {
         if formula_installed "${canonical}"; then
             # brew can still list a formula whose Cellar tree was removed; detect
             # that and repair it instead of failing later at link time.
-            prefix="$(brew --prefix "${canonical}" 2>/dev/null || true)"
+            prefix="$(formula_prefix "${canonical}")"
             if [[ -z "${prefix}" || ! -d "${prefix}" ]]; then
                 broken+=("${canonical}")
             fi
@@ -162,10 +243,12 @@ ensure_brew_deps() {
     if ((${#missing[@]})); then
         log "brew install ${missing[*]}"
         brew install "${missing[@]}"
+        BREW_FORMULAE_LOADED=0
     fi
     if ((${#broken[@]})); then
         log "brew reinstall (missing prefix): ${broken[*]}"
         brew reinstall "${broken[@]}"
+        BREW_FORMULAE_LOADED=0
     fi
 }
 
@@ -184,21 +267,22 @@ ensure_rust() {
     # kstring 2.0.4 (pulled by current Cargo.lock) needs rustc 1.96+.
     local min_rustc="1.96.0"
     local min_num current_num stable_num
+    local cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
 
-    prepend_path "${HOME}/.cargo/bin"
-    if [[ -f "${HOME}/.cargo/env" ]]; then
+    prepend_path "${cargo_home}/bin"
+    if [[ -f "${cargo_home}/env" ]]; then
         # shellcheck disable=SC1091
-        source "${HOME}/.cargo/env"
+        source "${cargo_home}/env"
     fi
 
     if ! command -v rustup >/dev/null 2>&1; then
         log "installing rustup (stable)"
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --no-modify-path --default-toolchain stable
-        prepend_path "${HOME}/.cargo/bin"
-        if [[ -f "${HOME}/.cargo/env" ]]; then
+        prepend_path "${cargo_home}/bin"
+        if [[ -f "${cargo_home}/env" ]]; then
             # shellcheck disable=SC1091
-            source "${HOME}/.cargo/env"
+            source "${cargo_home}/env"
         fi
     fi
 
@@ -236,16 +320,16 @@ ensure_rust() {
 }
 
 ensure_qt_env() {
-    local formula prefix
+    local formula prefix qt_cmake_path
     QT_PREFIXES=()
 
     for formula in "${QT_FORMULAE[@]}"; do
-        prefix="$(brew --prefix "${formula}")"
+        prefix="$(formula_prefix "${formula}")"
         [[ -d "${prefix}" ]] || die "missing ${formula} at ${prefix}"
         QT_PREFIXES+=("${prefix}")
     done
 
-    QTBASE_PREFIX="$(brew --prefix qtbase)"
+    QTBASE_PREFIX="$(formula_prefix qtbase)"
     if [[ -z "${QMAKE:-}" ]]; then
         if [[ -x "${QTBASE_PREFIX}/bin/qmake" ]]; then
             export QMAKE="${QTBASE_PREFIX}/bin/qmake"
@@ -257,29 +341,85 @@ ensure_qt_env() {
     fi
 
     prepend_path "$(dirname "${QMAKE}")"
-    export CMAKE_PREFIX_PATH="$(IFS=:; echo "${QT_PREFIXES[*]}")${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
+    qt_cmake_path="$(IFS=:; echo "${QT_PREFIXES[*]}")"
+    CMAKE_PREFIX_PATH="$(dedup_path_list "${qt_cmake_path}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}")"
+    export CMAKE_PREFIX_PATH
 }
 
 ensure_pkg_config_path() {
-    local brew_prefix formula prefix
-    brew_prefix="$(brew --prefix)"
-    export PKG_CONFIG_PATH="${brew_prefix}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+    local formula prefix pkg_paths
+    pkg_paths="${BREW_PREFIX}/lib/pkgconfig"
 
     for formula in openssl@3 sqlite; do
-        prefix="$(brew --prefix "${formula}" 2>/dev/null || true)"
+        prefix="$(formula_prefix "${formula}")"
         if [[ -d "${prefix}/lib/pkgconfig" ]]; then
-            export PKG_CONFIG_PATH="${prefix}/lib/pkgconfig:${PKG_CONFIG_PATH}"
+            pkg_paths="${pkg_paths}:${prefix}/lib/pkgconfig"
         fi
     done
 
+    # Do not inherit the caller's PKG_CONFIG_PATH: pkg-config records its exact
+    # value in every -sys fingerprint, so shell-to-shell differences silently
+    # re-run build scripts. Extra roots are opt-in.
+    if [[ -n "${IDESCRIPTOR_EXTRA_PKG_CONFIG_PATH:-}" ]]; then
+        pkg_paths="${pkg_paths}:${IDESCRIPTOR_EXTRA_PKG_CONFIG_PATH}"
+    fi
+    PKG_CONFIG_PATH="$(dedup_path_list "${pkg_paths}")"
+    export PKG_CONFIG_PATH
+
     command -v pkg-config >/dev/null 2>&1 || command -v pkgconf >/dev/null 2>&1 \
         || die "pkg-config/pkgconf is missing"
+}
+
+# Make the parallelism explicit and controllable; ninja already defaults to
+# all cores, but exported knobs keep CI and local runs consistent.
+configure_jobs() {
+    if [[ -z "${BUILD_JOBS:-}" ]]; then
+        BUILD_JOBS="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+    fi
+    [[ -n "${BUILD_JOBS:-}" ]] || BUILD_JOBS=4
+    export BUILD_JOBS
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${BUILD_JOBS}}"
+    export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-${BUILD_JOBS}}"
 }
 
 ensure_ninja_generator() {
     command -v ninja >/dev/null 2>&1 || die "ninja is required but not found"
     export CMAKE_GENERATOR="Ninja"
     log "using Ninja generator for CMake (fast incremental builds)"
+}
+
+# sccache caches native compiler output across build-script and target
+# directory changes. Rust incremental output remains Cargo's fast path for
+# local debug edits; release builds opt into the Rust wrapper because Cargo
+# does not enable incremental compilation there.
+ensure_compiler_cache() {
+    SCCACHE_BIN=""
+
+    if [[ "${IDESCRIPTOR_USE_SCCACHE:-1}" == 0 ]]; then
+        log "compiler cache disabled (IDESCRIPTOR_USE_SCCACHE=0)"
+        return 0
+    fi
+    if ! SCCACHE_BIN="$(command -v sccache)"; then
+        log "warning: sccache is unavailable; native compilation will run uncached"
+        return 0
+    fi
+
+    export IDESCRIPTOR_SCCACHE="${SCCACHE_BIN}"
+    export SCCACHE_BASEDIRS="${SCCACHE_BASEDIRS:-${ROOT}}"
+    # --start-server exits non-zero when a server is already running, so use a
+    # read-only stats request to distinguish "already healthy" from failure.
+    "${SCCACHE_BIN}" --start-server >/dev/null 2>&1 || true
+    if ! "${SCCACHE_BIN}" --show-stats >/dev/null 2>&1; then
+        log "warning: sccache is not responding; native compilation may run uncached"
+    fi
+
+    # CMake's launcher settings apply to the main rust-cpp target and native
+    # dependency builds that honor these environment defaults.
+    export CMAKE_C_COMPILER_LAUNCHER="${SCCACHE_BIN}"
+    export CMAKE_CXX_COMPILER_LAUNCHER="${SCCACHE_BIN}"
+    export CMAKE_OBJC_COMPILER_LAUNCHER="${SCCACHE_BIN}"
+    export CMAKE_OBJCXX_COMPILER_LAUNCHER="${SCCACHE_BIN}"
+    log "native compiler cache: ${SCCACHE_BIN}"
 }
 
 # Print absolute paths under the active Homebrew prefix that a build graph or
@@ -316,6 +456,8 @@ repair_brew_missing_refs() {
     local -a pending=()
     local -a unique=()
 
+    [[ -n "${BREW_PREFIX}" ]] || return 0
+
     for path in "$@"; do
         case "${path}" in
             "${BREW_PREFIX}"/Cellar/*) rel="${path#"${BREW_PREFIX}"/Cellar/}" ;;
@@ -325,7 +467,11 @@ repair_brew_missing_refs() {
         formula="${rel%%/*}"
         [[ -n "${formula}" ]] || continue
         if [[ ! -d "${BREW_PREFIX}/Cellar/${formula}" && ! -d "${BREW_PREFIX}/opt/${formula}" ]]; then
-            pending+=("${formula}")
+            if formula_installed "${formula}"; then
+                pending+=("${formula}")
+            else
+                log "warning: ${path} belongs to uninstalled formula '${formula}'; not reinstalling it"
+            fi
         fi
     done
 
@@ -344,14 +490,42 @@ repair_brew_missing_refs() {
     done
 
     log "reinstalling broken Homebrew formula(s): ${unique[*]}"
-    brew reinstall "${unique[@]}"
+    if ! brew reinstall "${unique[@]}"; then
+        log "warning: could not reinstall ${unique[*]}; continuing with a fresh build graph"
+    fi
+    BREW_FORMULAE_LOADED=0
+}
+
+# Stale caches can only appear when the toolchain environment moved. Hash the
+# inputs the scan depends on so unchanged runs skip walking target/.
+build_env_fingerprint() {
+    load_brew_formulae
+    {
+        printf 'qmake=%s\n' "${QMAKE:-}"
+        printf 'sdkroot=%s\n' "${SDKROOT:-}"
+        printf 'pkg_config_path=%s\n' "${PKG_CONFIG_PATH:-}"
+        printf 'cmake_prefix_path=%s\n' "${CMAKE_PREFIX_PATH:-}"
+        printf '%s\n' "${BREW_FORMULAE_VERSIONS}"
+    } | shasum -a 256 | awk '{print $1}'
 }
 
 # Cargo build-script outputs and any CMake caches can pin absolute Homebrew
 # paths; drop them so the next build re-probes the current environment.
 drop_stale_build_caches() {
-    local cache graph dir file line
+    local cache graph dir file line fingerprint marker unit
     local -a stale_paths=()
+
+    if [[ "${SKIP_STALE_SCAN:-0}" == 1 ]]; then
+        log "skipping stale build-cache scan (SKIP_STALE_SCAN=1)"
+        return 0
+    fi
+
+    fingerprint="$(build_env_fingerprint)"
+    marker="${TARGET_DIR}/.build-env-fingerprint"
+    if [[ -f "${marker}" && "$(cat "${marker}")" == "${fingerprint}" ]]; then
+        log "build environment unchanged; skipping stale build-cache scan"
+        return 0
+    fi
 
     for cache in "${TARGET_DIR}"/*/build/*/out/build/CMakeCache.txt; do
         [[ -f "${cache}" ]] || continue
@@ -360,23 +534,55 @@ drop_stale_build_caches() {
         while IFS= read -r line; do
             [[ -n "${line}" ]] && stale_paths+=("${line}")
         done < <(stale_brew_refs "${cache}" "${graph}")
-        if ((${#stale_paths[@]})) || grep -Eq '_DIR:PATH=[^=]*-NOTFOUND' "${cache}"; then
+        if ((${#stale_paths[@]})) \
+            || grep -Eq '_DIR:PATH=[^=]*-NOTFOUND|\.cache/macos-static/qt6' "${cache}"; then
             log "dropping stale CMake cache (${cache})"
             repair_brew_missing_refs "${stale_paths[@]+"${stale_paths[@]}"}"
-            rm -rf "$(dirname "$(dirname "${cache}")")"
+            # Remove the whole build-script unit directory, not just out/.
+            # Cargo's freshness markers (output, invoked.timestamp,
+            # root-output) sit next to out/ and are left behind by an
+            # out/-only delete; cargo then replays the old script output
+            # instead of re-running it, OUT_DIR stays empty, and the
+            # rust-cpp proc macro panics on the missing generated archive.
+            unit="${cache%/out/build/CMakeCache.txt}"
+            rm -rf "${unit}"
         fi
     done
 
-    for dir in "${TARGET_DIR}"/*/build/idescriptor-*/; do
+    # Every build script records the environment it ran in. Dependency crates
+    # (gstreamer-sys, libheif-sys, ...) keep dead -I/-L paths there too, so scan
+    # every crate's output, not just this package's.
+    for dir in "${TARGET_DIR}"/*/build/*/; do
         [[ -d "${dir}" ]] || continue
+        if [[ -f "${dir}/output" ]] \
+            && grep -qF "${BREW_PREFIX}" "${dir}/output" \
+            && [[ -n "$(stale_brew_refs "${dir}/output")" ]]; then
+            log "dropping stale build-script output (${dir})"
+            rm -rf "${dir}"
+            continue
+        fi
+
+        # cpp_build dependency files can pin headers the output file omits; keep
+        # the recursive scan limited to this package to avoid walking every
+        # dependency's out/ tree.
+        case "${dir}" in
+            *"/${PACKAGE_NAME}-"*) ;;
+            *) continue ;;
+        esac
         while IFS= read -r file; do
-            if [[ -n "$(stale_brew_refs "${file}")" ]]; then
+            if grep -qF "${BREW_PREFIX}" "${file}" \
+                && [[ -n "$(stale_brew_refs "${file}")" ]]; then
                 log "dropping stale build-script output (${dir})"
                 rm -rf "${dir}"
                 break
             fi
-        done < <(find "${dir}" -type f \( -name '*.d' -o -name 'output' \) 2>/dev/null)
+        done < <(find "${dir}" -type f -name '*.d' 2>/dev/null)
     done
+
+    # Recompute after repairs: reinstalling a formula may have changed the
+    # environment the fingerprint was taken from.
+    mkdir -p "${TARGET_DIR}"
+    printf '%s\n' "$(build_env_fingerprint)" > "${marker}"
 }
 
 ensure_gst_qml6() {
@@ -393,6 +599,7 @@ ensure_gst_qml6() {
     if ! pkg-config --exists gstreamer-1.0 gstreamer-gl-1.0; then
         log "pkg-config cannot resolve GStreamer development files; reinstalling gstreamer"
         brew reinstall gstreamer
+        BREW_FORMULAE_LOADED=0
         pkg-config --exists gstreamer-1.0 gstreamer-gl-1.0 \
             || die "GStreamer development files are still missing after reinstall"
     fi
@@ -410,14 +617,18 @@ ensure_gst_qml6() {
     archive="gst-plugins-good-${version}.tar.xz"
     source_url="https://gstreamer.freedesktop.org/src/gst-plugins-good/${archive}"
 
-    if [[ ! -f "${GST_QML6_ROOT}/${archive}.sha256sum" ]]; then
+    if [[ ! -s "${GST_QML6_ROOT}/${archive}.sha256sum" ]]; then
         log "downloading ${archive}.sha256sum"
         curl --fail --location --retry 3 --output "${GST_QML6_ROOT}/${archive}.sha256sum" "${source_url}.sha256sum"
     fi
 
-    if [[ ! -f "${GST_QML6_ROOT}/${archive}" ]] \
+    if [[ ! -s "${GST_QML6_ROOT}/${archive}" ]] \
         || ! (cd "${GST_QML6_ROOT}" && shasum -a 256 --check --status "${archive}.sha256sum"); then
-        log "downloading ${archive}"
+        # Re-fetch both files: a truncated checksum download would otherwise
+        # make every subsequent run fail against the same bad sum.
+        log "downloading ${archive} (checksum missing or stale)"
+        rm -f "${GST_QML6_ROOT}/${archive}" "${GST_QML6_ROOT}/${archive}.sha256sum"
+        curl --fail --location --retry 3 --output "${GST_QML6_ROOT}/${archive}.sha256sum" "${source_url}.sha256sum"
         curl --fail --location --retry 3 --output "${GST_QML6_ROOT}/${archive}" "${source_url}"
         (cd "${GST_QML6_ROOT}" && shasum -a 256 --check "${archive}.sha256sum") \
             || die "checksum verification failed for ${archive}"
@@ -489,24 +700,26 @@ ensure_gst_qml6() {
         fi
     fi
 
-    if ! ninja -C "${builddir}" 2>&1 | tee "${GST_QML6_ROOT}/ninja.log"; then
-        # Auto-repair the common environment failure: the graph or link line
-        # pins an absolute path that no longer exists. Rebuild once from scratch
-        # before surfacing the error.
+    if ! ninja -C "${builddir}" -j "${BUILD_JOBS}" 2>&1 | tee "${GST_QML6_ROOT}/ninja.log"; then
+        # Auto-repair the common environment failure: the graph, include paths,
+        # or link line pin an absolute path that no longer exists. Rebuild once
+        # from scratch before surfacing the error.
+        if ! grep -Eq 'fatal error: .*file not found|ld: library not found|ninja: error:' "${GST_QML6_ROOT}/ninja.log"; then
+            die "ninja failed to build the qml6 plugin (log: ${GST_QML6_ROOT}/ninja.log)"
+        fi
         while IFS= read -r line; do
             if [[ -n "${line}" ]]; then
                 missing_paths+=("${line}")
             fi
         done < <(sed -n "s/^ninja: error: '\([^']*\)'.*/\1/p" "${GST_QML6_ROOT}/ninja.log" | sort -u)
         if ((${#missing_paths[@]})); then
-            log "ninja references missing paths; rebuilding the qml6 build dir once"
             repair_brew_missing_refs "${missing_paths[@]}"
-            rm -rf "${builddir}"
-            meson setup "${builddir}" "${srcdir}" "${setup_flags[@]}"
-            ninja -C "${builddir}" || die "ninja failed to build the qml6 plugin (log: ${GST_QML6_ROOT}/ninja.log)"
-        else
-            die "ninja failed to build the qml6 plugin (log: ${GST_QML6_ROOT}/ninja.log)"
         fi
+        log "ninja hit missing environment files; rebuilding the qml6 build dir once"
+        rm -rf "${builddir}"
+        meson setup "${builddir}" "${srcdir}" "${setup_flags[@]}"
+        ninja -C "${builddir}" -j "${BUILD_JOBS}" 2>&1 | tee -a "${GST_QML6_ROOT}/ninja.log" \
+            || die "ninja failed to build the qml6 plugin (log: ${GST_QML6_ROOT}/ninja.log)"
     fi
 
     [[ -f "${GST_QML6_PLUGIN}" ]] || die "qml6 plugin was not built at ${GST_QML6_PLUGIN}"
@@ -516,6 +729,7 @@ ensure_gst_qml6() {
 ensure_macos
 ensure_xcode
 ensure_homebrew
+configure_jobs
 ensure_submodules
 
 if [[ "${SKIP_DEPS:-}" != 1 ]]; then
@@ -526,6 +740,8 @@ ensure_rust
 ensure_qt_env
 ensure_pkg_config_path
 ensure_ninja_generator
+ensure_compiler_cache
+export IDESCRIPTOR_CPP_BACKEND="${IDESCRIPTOR_CPP_BACKEND:-ninja}"
 drop_stale_build_caches
 
 # ponytail: check for static Qt and skip gst_qml6 if using static build
@@ -542,21 +758,29 @@ log "QMAKE=${QMAKE}"
 log "CMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
 
 HAS_RELEASE=0
+CARGO_ARGS=()
 for arg in "$@"; do
     if [[ "${arg}" == "--release" ]]; then
         HAS_RELEASE=1
-        break
+        continue
     fi
+    CARGO_ARGS+=("${arg}")
 done
 
 if [[ "${HAS_RELEASE}" == 1 ]]; then
     PROFILE="release"
+    if [[ -n "${IDESCRIPTOR_SCCACHE:-}" && "${IDESCRIPTOR_RUST_SCCACHE:-1}" != 0 ]]; then
+        export RUSTC_WRAPPER="${IDESCRIPTOR_SCCACHE}"
+    fi
     log "building release profile"
-    cargo build --release "$@"
+    cargo build --release "${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"}"
 else
     PROFILE="debug"
+    if [[ "${IDESCRIPTOR_RUST_SCCACHE:-0}" == 1 && -n "${IDESCRIPTOR_SCCACHE:-}" ]]; then
+        export RUSTC_WRAPPER="${IDESCRIPTOR_SCCACHE}"
+    fi
     log "building debug profile (pass --release for optimized build)"
-    cargo build "$@"
+    cargo build "${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"}"
 fi
 
 VERSION="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"

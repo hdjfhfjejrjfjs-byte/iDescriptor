@@ -104,7 +104,8 @@ winfsp-sys = { git = "https://github.com/uncor3/winfsp-rs.git", rev = "23a582913
 idevice = { path = "lib/idevice-rs/idevice" }
 
 [build-dependencies]
-cpp_build = "0.5.11"
+cpp_build = { package = "idescriptor-cpp-build", path = "lib/idescriptor-cpp-build" }
+cmake = "0.1.58"
 walkdir = "2.5.0"
 embed-resource = "3.0"
 pkg-config = "0.3.33"
