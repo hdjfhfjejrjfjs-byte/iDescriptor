@@ -122,7 +122,7 @@ impl FlashManager {
     fn check_usb_requirement(&mut self) {
         let qt_thread = self.qt_thread();
         RUNTIME.spawn(async move {
-            let ready = crate::diagnose::check_flash_usb_requirement().await.is_ok();
+            let ready = check_flash_usb_requirement().await.is_ok();
             qt_thread.queue(move |manager| manager.usbRequirementChecked(ready));
         });
     }
@@ -509,12 +509,20 @@ struct AcquiredDevice {
     sep_nonce: Option<Vec<u8>>,
 }
 
+async fn check_flash_usb_requirement() -> anyhow::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::diagnose::check_flash_usb_requirement().await?;
+    }
+    Ok(())
+}
+
 async fn run_flash(
     request: FlashRequest,
     reporter: FlashReporter,
     cancel: RestoreCancel,
 ) -> Result<(), IdeviceError> {
-    crate::diagnose::check_flash_usb_requirement()
+    check_flash_usb_requirement()
         .await
         .map_err(|err| IdeviceError::Restore(RestoreError::Other(err.to_string())))?;
     reporter.log(
