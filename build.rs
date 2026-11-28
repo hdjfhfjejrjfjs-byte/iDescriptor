@@ -35,89 +35,215 @@ fn emit_source_watch_paths(manifest_dir: &Path) {
     }
 }
 
-fn collect_cpp_dependencies(manifest_dir: &Path) -> Vec<PathBuf> {
-    let mut dependencies = Vec::new();
-    let source_dir = manifest_dir.join("src");
-    for entry in walkdir::WalkDir::new(&source_dir) {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let extension = entry.path().extension().and_then(|ext| ext.to_str());
-        if matches!(
-            extension,
-            Some("c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp")
-        ) {
-            dependencies.push(entry.path().to_path_buf());
+fn write_if_different(path: &Path, content: &[u8]) -> std::io::Result<bool> {
+    if fs::read(path).is_ok_and(|existing| existing == content) {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    Ok(true)
+}
+
+fn ninja_escape(raw: &str) -> String {
+    raw.replace('$', "$$")
+        .replace(' ', "$ ")
+        .replace(':', "$:")
+}
+
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn find_ninja() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("NINJA") {
+        let candidate = PathBuf::from(explicit);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
-    dependencies
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let candidate = dir.join(if cfg!(windows) { "ninja.exe" } else { "ninja" });
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for fallback in ["/opt/homebrew/bin/ninja", "/usr/local/bin/ninja", "/usr/bin/ninja"] {
+        let candidate = PathBuf::from(fallback);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_cxx_compiler(target_os: &str) -> String {
+    if let Ok(cxx) = env::var("CXX") {
+        let trimmed = cxx.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if target_os == "macos"
+        && let Ok(out) = Command::new("xcrun").args(["-f", "clang++"]).output()
+        && out.status.success()
+    {
+        let resolved = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !resolved.is_empty() {
+            return resolved;
+        }
+    }
+    "clang++".to_owned()
 }
 
 fn build_generated_cpp_with_ninja(
     manifest_dir: &Path,
     out_dir: &Path,
-    config: &mut cpp_build::Config,
+    target_os: &str,
+    ninja_bin: &Path,
     cpp_flags: &[String],
 ) {
-    let generated_path = out_dir.join("rust_cpp/cpp_closures.cpp");
-    let generated = cpp_build::generate_to(manifest_dir.join("src/main.rs"), &generated_path)
-        .unwrap_or_else(|err| panic!("failed to generate rust-cpp source: {err}"));
+    let rust_cpp_dir = out_dir.join("rust_cpp");
+    let emit_lines = env::var_os("IDESCRIPTOR_CPP_LINE_DIRECTIVES")
+        .is_some_and(|val| val == "1");
+    let generated = cpp_build::generate_units_to(
+        manifest_dir,
+        manifest_dir.join("src/main.rs"),
+        &rust_cpp_dir,
+        emit_lines,
+    )
+    .unwrap_or_else(|err| panic!("failed to generate rust-cpp units: {err}"));
 
-    let dependencies_path = out_dir.join("rust_cpp/CMakeDeps.txt");
-    let dependencies = collect_cpp_dependencies(manifest_dir);
-    let dependencies_text = dependencies
+    let pch_header = rust_cpp_dir.join("pch.hxx");
+    let pch_content = r#"#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <new>
+#include <cstdlib>
+#include <type_traits>
+#include <utility>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <string>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <QVariant>
+#include <QVariantList>
+#include <QVariantMap>
+#include <QByteArray>
+#include <QUrl>
+#include <QImage>
+#include <QRectF>
+#include <QJSValue>
+#include <QQmlEngine>
+#include <QQmlApplicationEngine>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include "src/qmetaobject_rust.hpp"
+"#;
+    write_if_different(&pch_header, pch_content.as_bytes())
+        .unwrap_or_else(|err| panic!("failed to write {}: {err}", pch_header.display()));
+
+    let cxx = resolve_cxx_compiler(target_os);
+    let mut flags = Vec::with_capacity(cpp_flags.len() + 4);
+    if !cpp_flags.iter().any(|flag| flag.starts_with("-std=")) {
+        flags.push("-std=c++17".to_owned());
+    }
+    flags.push("-fPIC".to_owned());
+    flags.extend(cpp_flags.iter().cloned());
+    if let Ok(sdkroot) = env::var("SDKROOT")
+        && !sdkroot.is_empty()
+        && !flags.iter().any(|flag| flag == "-isysroot")
+    {
+        flags.push("-isysroot".to_owned());
+        flags.push(sdkroot);
+    }
+
+    let quoted_flags = flags
         .iter()
-        .map(|path| path.to_string_lossy())
+        .map(|f| shell_quote(f))
         .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(&dependencies_path, dependencies_text)
-        .unwrap_or_else(|err| panic!("failed to write {}: {err}", dependencies_path.display()));
-
-    // Keep the exact rust-cpp compile configuration in the normal cc backend
-    // as well. It ensures flag support probing and include validation remain
-    // identical if the Ninja backend has to be disabled for diagnosis.
-    config.include(manifest_dir);
-
-    let mut cmake = cmake::Config::new(manifest_dir.join("native/cpp"));
-    cmake
-        .generator("Ninja")
-        .build_target("rust_cpp_generated")
-        .always_configure(true)
-        .define("CMAKE_BUILD_TYPE", "None")
-        .define("IDESCRIPTOR_CPP_SOURCE", &generated.path)
-        .define("IDESCRIPTOR_CPP_OUTPUT", out_dir)
-        .define("IDESCRIPTOR_CPP_DEPENDS_FILE", &dependencies_path);
-
-    for flag in cpp_flags {
-        cmake.cxxflag(flag);
-    }
-    if let Ok(sccache) = env::var("IDESCRIPTOR_SCCACHE") {
-        if !sccache.is_empty() {
-            cmake.define("IDESCRIPTOR_SCCACHE", sccache);
-        }
-    }
-    if let Ok(sdkroot) = env::var("SDKROOT") {
-        cmake.env("SDKROOT", sdkroot);
-    }
-
-    let destination = cmake.build();
+        .join(" ");
+    let quoted_cxx = shell_quote(&cxx);
     let library = out_dir.join("librust_cpp_generated.a");
+
+    let mut ninja_file = String::new();
+    ninja_file.push_str("# Generated by build.rs — direct Ninja graph with PCH and restat\n");
+    ninja_file.push_str("ninja_required_version = 1.7\n\n");
+    ninja_file.push_str(&format!(
+        "cxx = {quoted_cxx}\ncxxflags = {quoted_flags}\n\n"
+    ));
+    ninja_file.push_str(
+        "rule pch\n  command = $cxx $cxxflags -fpch-instantiate-templates -x c++-header -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = PCH $out\n\n",
+    );
+    ninja_file.push_str(
+        "rule cxx\n  command = $cxx $cxxflags -include-pch pch.hxx.pch -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = CXX $out\n\n",
+    );
+    ninja_file.push_str(
+        "rule ar\n  command = rm -f $out.tmp && ZERO_AR_DATE=1 ar crs $out.tmp $in && (cmp -s $out.tmp $out && rm -f $out.tmp || mv $out.tmp $out)\n  restat = 1\n  description = AR $out\n\n",
+    );
+    ninja_file.push_str("build pch.hxx.pch: pch pch.hxx\n\n");
+
+    let mut objects = Vec::with_capacity(generated.unit_cpps.len() + 1);
+    let mut all_sources = Vec::with_capacity(generated.unit_cpps.len() + 1);
+    all_sources.push(generated.metadata_cpp.clone());
+    all_sources.extend(generated.unit_cpps.iter().cloned());
+
+    for src in &all_sources {
+        let file_name = src.file_name().unwrap().to_string_lossy();
+        let obj_name = format!("{file_name}.o");
+        ninja_file.push_str(&format!(
+            "build {}: cxx {} | pch.hxx.pch\n",
+            ninja_escape(&obj_name),
+            ninja_escape(&file_name)
+        ));
+        objects.push(ninja_escape(&obj_name));
+    }
+
+    let escaped_lib = ninja_escape(&library.to_string_lossy());
+    ninja_file.push_str(&format!(
+        "\nbuild {}: ar {}\n\ndefault {}\n",
+        escaped_lib,
+        objects.join(" "),
+        escaped_lib
+    ));
+
+    let ninja_path = rust_cpp_dir.join("build.ninja");
+    write_if_different(&ninja_path, ninja_file.as_bytes())
+        .unwrap_or_else(|err| panic!("failed to write {}: {err}", ninja_path.display()));
+
+    let status = Command::new(ninja_bin)
+        .arg("-C")
+        .arg(&rust_cpp_dir)
+        .status()
+        .unwrap_or_else(|err| panic!("failed to execute {}: {err}", ninja_bin.display()));
+    if !status.success() {
+        panic!("Ninja failed while building rust-cpp units in {}", rust_cpp_dir.display());
+    }
     if !library.is_file() {
-        panic!(
-            "CMake/Ninja did not produce {} (cmake output: {})",
-            library.display(),
-            destination.display()
-        );
+        panic!("Ninja did not produce {}", library.display());
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=rust_cpp_generated");
-    println!("cargo:rustc-link-lib=c++");
-    if generated.changed {
-        println!("cargo:warning=regenerated rust-cpp translation unit");
+    println!(
+        "cargo:rustc-link-lib=static=rust_cpp_generated"
+    );
+    if target_os == "macos" {
+        println!("cargo:rustc-link-lib=c++");
+    } else if target_os != "windows" {
+        println!("cargo:rustc-link-lib=stdc++");
+    }
+    if generated.changed_count > 0 {
+        println!(
+            "cargo:warning=updated {} rust-cpp unit(s)",
+            generated.changed_count
+        );
     }
 }
 
@@ -125,16 +251,22 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let ninja_cpp = env::var("IDESCRIPTOR_CPP_BACKEND").as_deref() == Ok("ninja");
+    let backend_pref = env::var("IDESCRIPTOR_CPP_BACKEND").unwrap_or_default();
+    let ninja_bin = if backend_pref == "cc" {
+        None
+    } else if target_os == "macos" || backend_pref == "ninja" {
+        find_ninja()
+    } else {
+        None
+    };
 
     emit_source_watch_paths(&manifest_dir);
     for variable in [
         "IDESCRIPTOR_CPP_BACKEND",
-        "IDESCRIPTOR_SCCACHE",
+        "IDESCRIPTOR_CPP_LINE_DIRECTIVES",
         "IDESCRIPTOR_PACKAGE_MANAGER_MESSAGE",
         "SDKROOT",
         "QMAKE",
-        "CMAKE_PREFIX_PATH",
         "PKG_CONFIG_PATH",
         "CXX",
         "CXXFLAGS",
@@ -145,7 +277,6 @@ fn main() {
     println!("cargo:rerun-if-changed=packaging/shared/resources/app-icon/icon.ico");
     println!("cargo:rerun-if-changed=packaging/shared/resources/app-icon/icon.png");
     println!("cargo:rerun-if-changed=packaging/windows/idescriptor.rc");
-    println!("cargo:rerun-if-changed=native/cpp/CMakeLists.txt");
 
     let qt_include_path = env::var("DEP_QT_INCLUDE_PATH").unwrap();
     let qt_library_path = env::var("DEP_QT_LIBRARY_PATH").unwrap();
@@ -197,6 +328,7 @@ fn main() {
     }
     if target_os == "linux" && flatpak_build {
         config.define("IDESCRIPTOR_FLATPAK", None);
+        cpp_flags.push("-DIDESCRIPTOR_FLATPAK".to_owned());
     }
 
     for name in ["QtCore", "QtQuick", "QtQml"] {
@@ -277,11 +409,14 @@ fn main() {
         .expect("failed to compile Windows executable resources");
     }
 
-    if ninja_cpp {
-        if target_os != "macos" {
-            panic!("IDESCRIPTOR_CPP_BACKEND=ninja is currently supported on macOS only");
-        }
-        build_generated_cpp_with_ninja(&manifest_dir, &out_dir, &mut config, &cpp_flags);
+    if let Some(ninja_bin) = ninja_bin {
+        build_generated_cpp_with_ninja(
+            &manifest_dir,
+            &out_dir,
+            &target_os,
+            &ninja_bin,
+            &cpp_flags,
+        );
     } else {
         config.include(&qt_include_path).build("src/main.rs");
     }

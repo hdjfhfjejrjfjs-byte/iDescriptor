@@ -4,7 +4,7 @@
 use qmetaobject::qrc;
 
 qrc!(pub rsrc,
-    "/" {
+    "../.." as "/" {
         "resources/icons/bxs_terminal.svg",
         "resources/icons/clarity_eye-hide-line.svg",
         "resources/icons/clarity_eye-line.svg",
@@ -158,7 +158,7 @@ qrc!(pub rsrc,
 
 #[cfg(target_os = "macos")]
 qrc!(pub macos_rsrc,
-    "/" {
+    "../.." as "/" {
         "resources/keychain.mp4",
         "packaging/shared/resources/app-icon/icon.icns",
     }

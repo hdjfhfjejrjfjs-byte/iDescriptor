@@ -4,7 +4,7 @@
 use qmetaobject::qrc;
 
 qrc!(pub qml,
-    "/" {
+    "../.." as "/" {
         "src/ui/AlbumContents.qml",
         "src/ui/AppsTab.qml",
         "src/ui/AppSidebar.qml",
@@ -127,7 +127,7 @@ qrc!(pub qml,
 
 #[cfg(target_os = "linux")]
 qrc!(pub linux_qml,
-    "/" {
+    "../.." as "/" {
         "src/ui/ZLinuxWindow.qml",
         "src/ui/KeyringPassphraseDialog.qml",
     }
@@ -135,7 +135,7 @@ qrc!(pub linux_qml,
 
 #[cfg(target_os = "windows")]
 qrc!(pub windows_qml,
-    "/" {
+    "../.." as "/" {
         "src/ui/platform/windows/Index.qml",
         "src/ui/platform/windows/Main.qml",
         "src/ui/platform/windows/WindowEffectPanel.qml",
@@ -149,7 +149,7 @@ qrc!(pub windows_qml,
 
 #[cfg(target_os = "macos")]
 qrc!(pub macos_qml,
-    "/" {
+    "../.." as "/" {
         "src/ui/KeychainDialog.qml",
         "src/ui/platform/macos/Main.qml"
     }

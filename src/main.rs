@@ -51,7 +51,7 @@ pub mod platform;
 pub mod qml_image;
 pub mod qml_utils;
 pub mod qquickimageprovider_imp;
-pub mod qrc;
+pub use idescriptor_resources::qrc;
 pub mod qt_threading;
 mod screen_mirroring;
 pub mod screenshot;
@@ -63,7 +63,7 @@ pub mod status_window_controller;
 pub mod system_appearance;
 pub mod transfer_speed_tester;
 #[cfg(not(debug_assertions))]
-pub mod ui_qrc;
+pub use idescriptor_resources::ui_qrc;
 pub mod updater;
 pub mod utils;
 pub mod web_wireless_gallery_import;

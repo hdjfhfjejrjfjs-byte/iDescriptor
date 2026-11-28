@@ -16,4 +16,5 @@ devdiskimgs
 .qtcreator
 CMakeFiles
 target
+out
 .qmlls.ini

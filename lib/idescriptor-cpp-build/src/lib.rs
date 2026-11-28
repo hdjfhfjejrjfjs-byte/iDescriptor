@@ -717,6 +717,402 @@ pub struct GeneratedCpp {
     pub changed: bool,
 }
 
+/// A set of per-module C++ translation units plus one shared metadata TU.
+#[derive(Debug)]
+pub struct GeneratedCppUnits {
+    pub metadata_cpp: PathBuf,
+    pub unit_cpps: Vec<PathBuf>,
+    pub changed_count: usize,
+}
+
+fn metadata_type_expr(cpp_type: &str) -> &str {
+    let trimmed = cpp_type.trim();
+    if trimmed.ends_with('*') && !trimmed.contains("::*") && !trimmed.contains("(*") {
+        "void*"
+    } else {
+        trimmed
+    }
+}
+
+fn module_slug(manifest_dir: &Path, source_path: &Path) -> String {
+    let relative = source_path.strip_prefix(manifest_dir).unwrap_or(source_path);
+    let without_ext = relative.with_extension("");
+    let raw = without_ext.to_string_lossy();
+    let mut slug = String::from("tu_");
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+        } else {
+            slug.push('_');
+        }
+    }
+    slug
+}
+
+fn generate_unit_cpp(
+    unit: &parser::FileUnit,
+    callbacks_count: u32,
+    seen_hashes: &mut std::collections::HashMap<u64, ClosureSig>,
+    all_sizealign: &mut Vec<String>,
+    extra_metadata_snippets: &mut String,
+) -> Vec<u8> {
+    let mut output = Vec::new();
+    write!(output, "{}", INTERNAL_CPP_STRUCTS).unwrap();
+
+    if callbacks_count > 0 {
+        writeln!(
+            output,
+            "extern \"C\" {{\n    extern void (*rust_cpp_callbacks{file_hash}[{callbacks_count}])();\n}}",
+            file_hash = file_hash(),
+            callbacks_count = callbacks_count
+        )
+        .unwrap();
+    }
+
+    write!(output, "{}\n\n", &unit.snippets).unwrap();
+
+    for Closure {
+        body_str,
+        sig,
+        callback_offset,
+        ..
+    } in &unit.closures
+    {
+        let ClosureSig { captures, cpp, .. } = sig;
+        let hash = sig.name_hash();
+        let name = sig.extern_name();
+
+        match seen_hashes.entry(hash) {
+            Entry::Occupied(e) => {
+                if e.get() != sig {
+                    warnln!("Hash collision detected.");
+                } else {
+                    continue;
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert(sig.clone());
+            }
+        }
+
+        let is_void = cpp == "void";
+        if is_void {
+            all_sizealign.push(format!(
+                "{{{hash}ull, 0, 1, {callback_offset}ull << 32}}",
+                hash = hash,
+                callback_offset = callback_offset
+            ));
+        } else {
+            let meta_ty = metadata_type_expr(cpp);
+            all_sizealign.push(format!(
+                "{{{hash}ull, sizeof({ty}), rustcpp::AlignOf<{ty}>::value, rustcpp::Flags<{ty}>::value | {callback_offset}ull << 32}}",
+                hash = hash,
+                ty = meta_ty,
+                callback_offset = callback_offset
+            ));
+        }
+        for Capture { cpp, .. } in captures {
+            let meta_ty = metadata_type_expr(cpp);
+            all_sizealign.push(format!(
+                "{{{hash}ull, sizeof({ty}), rustcpp::AlignOf<{ty}>::value, rustcpp::Flags<{ty}>::value}}",
+                hash = hash,
+                ty = meta_ty
+            ));
+        }
+
+        let params = captures
+            .iter()
+            .map(
+                |&Capture {
+                     mutable,
+                     ref name,
+                     ref cpp,
+                 }| {
+                    if mutable {
+                        format!("{} & {}", cpp, name)
+                    } else {
+                        format!("{} const& {}", cpp, name)
+                    }
+                },
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        if is_void {
+            writeln!(
+                output,
+                "extern \"C\" {{\nvoid {name}({params}) {{\n{body}\n}}\n}}",
+                name = &name,
+                params = params,
+                body = body_str
+            )
+            .unwrap();
+        } else {
+            let comma = if params.is_empty() { "" } else { "," };
+            let args = captures
+                .iter()
+                .map(|Capture { name, .. }| name.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(
+                output,
+                "static inline {ty} {name}_impl({params}) {{\n{body}\n}}\nextern \"C\" {{\nvoid {name}({params}{comma} void* __result) {{\n    ::new(__result) ({ty})({name}_impl({args}));\n}}\n}}",
+                name = &name,
+                params = params,
+                comma = comma,
+                ty = cpp,
+                args = args,
+                body = body_str
+            )
+            .unwrap();
+        }
+    }
+
+    if !unit.classes.is_empty() {
+        extra_metadata_snippets.push_str(&unit.snippets);
+        extra_metadata_snippets.push('\n');
+    }
+
+    for class in &unit.classes {
+        let hash = class.name_hash();
+        all_sizealign.push(format!(
+            "{{{hash}ull, sizeof({ty}), rustcpp::AlignOf<{ty}>::value, rustcpp::Flags<{ty}>::value}}",
+            hash = hash,
+            ty = class.cpp
+        ));
+
+        writeln!(
+            output,
+            "{line}RUST_CPP_CLASS_HELPER({hash}, {cpp_name})",
+            line = class.line,
+            hash = hash,
+            cpp_name = class.cpp
+        )
+        .unwrap();
+
+        if class.derives("PartialEq") {
+            writeln!(
+                output,
+                "{line}extern \"C\" bool __cpp_equal_{hash}(const {name} *a, const {name} *b) {{ return *a == *b; }}",
+                line = class.line,
+                hash = hash,
+                name = class.cpp
+            )
+            .unwrap();
+        }
+        if class.derives("PartialOrd") {
+            writeln!(
+                output,
+                "{line}extern \"C\" int __cpp_compare_{hash}(const {name} *a, const {name} *b, int cmp) {{ return rustcpp::compare_helper(*a, *b, cmp); }}",
+                line = class.line,
+                hash = hash,
+                name = class.cpp
+            )
+            .unwrap();
+        }
+    }
+
+    output
+}
+
+fn generate_metadata_cpp(
+    callbacks_count: u32,
+    all_sizealign: &[String],
+    extra_snippets: &str,
+) -> Vec<u8> {
+    let mut output = Vec::new();
+    write!(output, "{}", INTERNAL_CPP_STRUCTS).unwrap();
+
+    if !extra_snippets.is_empty() {
+        write!(output, "{}\n", extra_snippets).unwrap();
+    }
+
+    if callbacks_count > 0 {
+        writeln!(
+            output,
+            "extern \"C\" {{\n    void (*rust_cpp_callbacks{file_hash}[{callbacks_count}])() = {{}};\n}}",
+            file_hash = file_hash(),
+            callbacks_count = callbacks_count
+        )
+        .unwrap();
+    }
+
+    let magic = STRUCT_METADATA_MAGIC
+        .iter()
+        .map(|mag| format!("{}", mag))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let array_len = std::cmp::max(1, all_sizealign.len());
+    let data = if all_sizealign.is_empty() {
+        "{0ull, 0, 1, 0}".to_owned()
+    } else {
+        all_sizealign.join(",\n        ")
+    };
+
+    writeln!(
+        output,
+        r#"
+namespace rustcpp {{
+
+template<typename T>
+struct AlignOf {{
+    struct Inner {{
+        char a;
+        T b;
+    }};
+    static const uintptr_t value = sizeof(Inner) - sizeof(T);
+}};
+
+template<typename T>
+struct Flags {{
+    static const uintptr_t value =
+        (std::is_copy_constructible<T>::value << {flag_is_copy_constructible}) |
+        (std::is_default_constructible<T>::value << {flag_is_default_constructible}) |
+#if !defined(__GNUC__) || (__GNUC__ + 0 >= 5) || defined(__clang__)
+        (std::is_trivially_destructible<T>::value << {flag_is_trivially_destructible}) |
+        (std::is_trivially_copyable<T>::value << {flag_is_trivially_copyable}) |
+        (std::is_trivially_default_constructible<T>::value << {flag_is_trivially_default_constructible}) |
+#endif
+        0;
+}};
+
+struct SizeAlign {{
+    uint64_t hash;
+    uint64_t size;
+    uint64_t align;
+    uint64_t flags;
+}};
+
+struct MetaData {{
+    uint8_t magic[128];
+    uint8_t version[16];
+    uint64_t endianness_check;
+    uint64_t length;
+    SizeAlign data[{array_len}];
+}};
+
+MetaData metadata_{hash} = {{
+    {{ {magic} }},
+    "{version}",
+    0xffef,
+    {length},
+    {{
+        {data}
+    }}
+}};
+
+}} // namespace rustcpp"#,
+        hash = file_hash(),
+        data = data,
+        length = all_sizealign.len(),
+        array_len = array_len,
+        magic = magic,
+        version = VERSION,
+        flag_is_copy_constructible = flags::IS_COPY_CONSTRUCTIBLE,
+        flag_is_default_constructible = flags::IS_DEFAULT_CONSTRUCTIBLE,
+        flag_is_trivially_destructible = flags::IS_TRIVIALLY_DESTRUCTIBLE,
+        flag_is_trivially_copyable = flags::IS_TRIVIALLY_COPYABLE,
+        flag_is_trivially_default_constructible = flags::IS_TRIVIALLY_DEFAULT_CONSTRUCTIBLE,
+    )
+    .unwrap();
+
+    output
+}
+
+/// Generate per-module C++ translation units plus a shared metadata unit.
+///
+/// Unless `emit_line_directives` is true, `#line` directives are omitted so
+/// pure-Rust edits above a `cpp!` block never rewrite `.cpp` files or trigger
+/// C++ recompilation.
+pub fn generate_units_to<P: AsRef<Path>, Q: AsRef<Path>, R: AsRef<Path>>(
+    manifest_dir: P,
+    crate_root: Q,
+    output_dir: R,
+    emit_line_directives: bool,
+) -> Result<GeneratedCppUnits, String> {
+    assert_eq!(
+        env!("CARGO_PKG_VERSION"),
+        VERSION,
+        "Internal Error: mismatched cpp_common and cpp_build versions"
+    );
+
+    let manifest_dir = manifest_dir.as_ref();
+    let output_dir = output_dir.as_ref();
+    std::fs::create_dir_all(output_dir)
+        .map_err(|err| format!("failed to create {}: {err}", output_dir.display()))?;
+
+    let mut visitor = parser::Parser::new(emit_line_directives);
+    visitor
+        .parse_crate(crate_root.as_ref().to_owned())
+        .map_err(|err| err.to_string())?;
+
+    let mut units = visitor.file_units;
+    units.sort_by(|a, b| a.source_path.cmp(&b.source_path));
+
+    let mut seen_hashes = std::collections::HashMap::new();
+    let mut all_sizealign = Vec::new();
+    let mut extra_metadata_snippets = String::new();
+    let mut unit_cpps = Vec::with_capacity(units.len());
+    let mut expected_names = std::collections::HashSet::new();
+    let mut changed_count = 0usize;
+
+    for unit in &units {
+        let slug = module_slug(manifest_dir, &unit.source_path);
+        let file_name = format!("{slug}.cpp");
+        expected_names.insert(file_name.clone());
+        let unit_path = output_dir.join(&file_name);
+        let bytes = generate_unit_cpp(
+            unit,
+            visitor.callbacks_count,
+            &mut seen_hashes,
+            &mut all_sizealign,
+            &mut extra_metadata_snippets,
+        );
+        if write_if_different(&unit_path, &bytes)
+            .map_err(|err| format!("failed to write {}: {err}", unit_path.display()))?
+        {
+            changed_count += 1;
+        }
+        unit_cpps.push(unit_path);
+    }
+
+    let metadata_name = "metadata.cpp".to_owned();
+    expected_names.insert(metadata_name.clone());
+    let metadata_cpp = output_dir.join(metadata_name);
+    let metadata_bytes = generate_metadata_cpp(
+        visitor.callbacks_count,
+        &all_sizealign,
+        &extra_metadata_snippets,
+    );
+    if write_if_different(&metadata_cpp, &metadata_bytes)
+        .map_err(|err| format!("failed to write {}: {err}", metadata_cpp.display()))?
+    {
+        changed_count += 1;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(output_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with("tu_")
+                && name_str.ends_with(".cpp")
+                && !expected_names.contains(name_str)
+            {
+                let _ = std::fs::remove_file(entry.path());
+                changed_count += 1;
+            }
+        }
+    }
+
+    Ok(GeneratedCppUnits {
+        metadata_cpp,
+        unit_cpps,
+        changed_count,
+    })
+}
+
 /// Generate the rust-cpp translation unit without compiling it.
 ///
 /// The output is left untouched when its bytes match the previous generation.

@@ -1,3 +1,13 @@
+[workspace]
+members = [
+    ".",
+    "lib/macros",
+    "lib/zupdater",
+    "lib/idescriptor-cpp-build",
+    "lib/idescriptor-resources",
+]
+exclude = ["lib/idevice-rs"]
+
 [package]
 name = "idescriptor"
 version = "0.6.2"
@@ -68,6 +78,7 @@ qttypes     = { version = "0.2.12", default-features = false, features = ["requi
 url = "2.5.8"
 oneshot = "0.2.1"
 macros = { path = "lib/macros"}
+idescriptor-resources = { path = "lib/idescriptor-resources" }
 base64 = "0.22.1"
 reqwest = { version = "0.13.4", features = ["query"] }
 zip = "8.6.0"
@@ -105,7 +116,6 @@ idevice = { path = "lib/idevice-rs/idevice" }
 
 [build-dependencies]
 cpp_build = { package = "idescriptor-cpp-build", path = "lib/idescriptor-cpp-build" }
-cmake = "0.1.58"
 walkdir = "2.5.0"
 embed-resource = "3.0"
 pkg-config = "0.3.33"

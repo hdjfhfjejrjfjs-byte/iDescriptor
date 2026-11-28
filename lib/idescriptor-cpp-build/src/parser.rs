@@ -349,18 +349,55 @@ fn line_directive(path: &Path, cur: Cursor) -> String {
     line
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
+pub struct FileUnit {
+    pub source_path: PathBuf,
+    pub snippets: String,
+    pub closures: Vec<Closure>,
+    pub classes: Vec<Class>,
+}
+
 pub struct Parser {
     pub closures: Vec<Closure>,
     pub classes: Vec<Class>,
     pub snippets: String,
     pub callbacks_count: u32,
+    pub file_units: Vec<FileUnit>,
+    pub emit_line_directives: bool,
     current_path: PathBuf, // The current file being parsed
     mod_dir: PathBuf,
     mod_error: Option<Error>, // An error occuring while visiting the modules
 }
 
+impl Default for Parser {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
 impl Parser {
+    pub fn new(emit_line_directives: bool) -> Self {
+        Self {
+            closures: Vec::new(),
+            classes: Vec::new(),
+            snippets: String::new(),
+            callbacks_count: 0,
+            file_units: Vec::new(),
+            emit_line_directives,
+            current_path: PathBuf::new(),
+            mod_dir: PathBuf::new(),
+            mod_error: None,
+        }
+    }
+
+    fn maybe_line_directive(&self, cur: Cursor) -> String {
+        if self.emit_line_directives {
+            line_directive(&self.current_path, cur)
+        } else {
+            String::new()
+        }
+    }
+
     pub fn parse_crate(&mut self, crate_root: PathBuf) -> Result<(), Error> {
         let parent = crate_root
             .parent()
@@ -390,7 +427,24 @@ impl Parser {
         swap(&mut self.current_path, &mut current_path);
         swap(&mut self.mod_dir, &mut mod_dir);
 
+        let snippets_start = self.snippets.len();
+        let closures_start = self.closures.len();
+        let classes_start = self.classes.len();
+
         self.find_cpp_macros(&s)?;
+
+        if self.snippets.len() > snippets_start
+            || self.closures.len() > closures_start
+            || self.classes.len() > classes_start
+        {
+            self.file_units.push(FileUnit {
+                source_path: self.current_path.clone(),
+                snippets: self.snippets[snippets_start..].to_owned(),
+                closures: self.closures[closures_start..].to_vec(),
+                classes: self.classes[classes_start..].to_vec(),
+            });
+        }
+
         self.visit_file(&fi);
         if let Some(err) = self.mod_error.take() {
             return Err(err);
@@ -514,7 +568,8 @@ impl Parser {
         match ::syn::parse2::<Macro>(input).map_err(|e| LineError(x.line, e.to_string()))? {
             Macro::Closure(mut c) => {
                 c.callback_offset = self.callbacks_count;
-                c.body_str = line_directive(&self.current_path, begin)
+                let prefix = self.maybe_line_directive(begin);
+                c.body_str = prefix
                     + &expand_sub_rust_macro(
                         extracted.to_string(),
                         ExpandSubMacroType::Closure(&mut self.callbacks_count),
@@ -524,8 +579,9 @@ impl Parser {
             }
             Macro::Lit(_l) => {
                 self.snippets.push('\n');
+                let prefix = self.maybe_line_directive(begin);
                 let snip = expand_sub_rust_macro(
-                    line_directive(&self.current_path, begin) + extracted,
+                    prefix + extracted,
                     ExpandSubMacroType::Lit,
                 )
                 .map_err(|e| e.add_line(begin.line))?;
@@ -542,7 +598,7 @@ impl Parser {
             .map_err(|_| LineError(x.line, "TokenStream parse error".into()))?;
         let mut class =
             ::syn::parse2::<Class>(input).map_err(|e| LineError(x.line, e.to_string()))?;
-        class.line = line_directive(&self.current_path, x);
+        class.line = self.maybe_line_directive(x);
         self.classes.push(class);
         Ok(())
     }
