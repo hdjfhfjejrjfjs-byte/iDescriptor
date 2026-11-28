@@ -20,6 +20,9 @@ Item {
         return val
     }
 
+    property string mode: v("mode", qsTr("Recovery"))
+
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 24
@@ -54,26 +57,41 @@ Item {
 
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("%1 mode").arg(v("mode", qsTr("Recovery")))
+                    text: qsTr("%1 mode").arg(mode)
                     color: App.Theme.textMuted
                     font.pixelSize: 14
                     elide: Text.ElideRight
                 }
 
-                Button {
-                    text: qsTr("Exit Recovery Mode")
-                    highlighted: true
-                    enabled: v("ecid", "") !== ""
-                    onClicked: {
-                        const success = core.exit_recovery_mode(v("ecid", ""))
-                        if (success) {
-                            App.Helpers.showInfo(
-                                root,
-                                qsTr("The command to exit recovery mode was sent successfully. The device should restart shortly."))
-                        } else {
-                            App.Helpers.showError(
-                                root,
-                                qsTr("Failed to exit recovery mode. This could be due to USB permissions."))
+                RowLayout {
+                    Button {
+                        text: qsTr("Go Flash")
+                        enabled: root.v("ecid", "") !== ""
+                        onClicked: {
+                            //FIXME: we need enums and we need to pass ecid
+                            Toolbox.toolClicked(21, false, false)
+                        }
+                    }
+
+                    Button {
+                        text: qsTr("Exit Recovery Mode")
+                        // cannot exit recovery in DFU mode
+                        // WTF and KIS modes are untested
+                        // FIXME: use enums in the future
+                        visible: mode != "DFU"
+                        highlighted: true
+                        enabled: v("ecid", "") !== ""
+                        onClicked: {
+                            const success = core.exit_recovery_mode(v("ecid", ""))
+                            if (success) {
+                                App.Helpers.showInfo(
+                                    root,
+                                    qsTr("The command to exit recovery mode was sent successfully. The device should restart shortly."))
+                            } else {
+                                App.Helpers.showError(
+                                    root,
+                                    qsTr("Failed to exit recovery mode. This could be due to USB permissions."))
+                            }
                         }
                     }
                 }

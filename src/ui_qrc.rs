@@ -78,6 +78,7 @@ qrc!(pub qml,
         // base/
         "src/ui/base/AnimatedTab.qml",
         "src/ui/base/LocationSelector.qml",
+        "src/ui/base/SegmentedTabs.qml",
         "src/ui/base/Spinner.qml",
         "src/ui/base/StateView.qml",
         "src/ui/base/ThemedSplitView.qml",
@@ -90,6 +91,7 @@ qrc!(pub qml,
         "src/ui/base/AnimatedDialog.qml",
 
         // tools/
+        "src/ui/tools/FirmwareManager.qml",
         "src/ui/tools/Airplay.qml",
         "src/ui/tools/CableInfo.qml",
         "src/ui/tools/QueryMobileGestalt.qml",
@@ -99,12 +101,17 @@ qrc!(pub qml,
         "src/ui/tools/WiredGalleryImport.qml",
         "src/ui/tools/IFuse.qml",
         "src/ui/tools/LiveScreen.qml",
+        "src/ui/tools/ScreenMirroring.qml",
         "src/ui/tools/NetworkDevices.qml",
         "src/ui/tools/SSHTerminalTool.qml",
         "src/ui/tools/SSHProcessWindow.qml",
         "src/ui/tools/BackupManager.qml",
         "src/ui/tools/BatteryInfo.qml",
         "src/ui/tools/TransferSpeedTest.qml",
+
+        // actions
+        "src/ui/actions/FlashAction.qml",
+        "src/ui/base/FlashActionWindow.qml",
 
         // app-store/
         "src/ui/app-store/AppDetails.qml",
@@ -124,6 +131,7 @@ qrc!(pub qml,
 qrc!(pub linux_qml,
     "/" {
         "src/ui/ZLinuxWindow.qml",
+        "src/ui/KeyringPassphraseDialog.qml",
     }
 );
 
@@ -137,6 +145,7 @@ qrc!(pub windows_qml,
         "src/ui/base/+windows/DefaultWindow.qml",
         "src/ui/base/+windows/ToolWindow.qml",
         "src/ui/base/+windows/Spinner.qml",
+        "src/ui/KeyringPassphraseDialog.qml",
     }
 );
 

@@ -10,6 +10,7 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
 
     println!("cargo:rerun-if-changed=src/native.rs");
+    println!("cargo:rerun-if-changed=src/screen_mirroring/mod.rs");
     println!("cargo:rerun-if-changed=src/media_decoder.rs");
     println!("cargo:rerun-if-changed=src/status_window_controller.rs");
     println!("cargo:rerun-if-changed=src/system_appearance.rs");
@@ -43,6 +44,10 @@ fn main() {
     // cpp_build — scans the crate root and compiles its cpp! macro modules
     // ------------------------------------------------------------------
     let mut config = cpp_build::Config::new();
+    if target_os == "macos" {
+        config.flag("-fblocks");
+        println!("cargo:rerun-if-changed=src/developer_images/native.rs");
+    }
     // GCC 16 diagnoses a SFINAE pattern used by the Qt headers. This is
     // third-party compatibility noise, so suppress it only when supported.
     config.flag_if_supported("-Wno-sfinae-incomplete");
@@ -140,6 +145,11 @@ fn main() {
 
     pkg_config::Config::new().probe("glib-2.0").unwrap();
     pkg_config::Config::new().probe("gobject-2.0").unwrap();
+    // libheif-sys 1.12 links by name; discover non-default library paths here.
+    pkg_config::Config::new()
+        .atleast_version("1.12")
+        .probe("libheif")
+        .unwrap();
 
     // GStreamer
     for pkg in &[
