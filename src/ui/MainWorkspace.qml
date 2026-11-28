@@ -57,10 +57,6 @@ Item {
             return qsTr("Toolbox")
         case "jailbroken":
             return qsTr("Jailbroken")
-        case "community":
-            return qsTr("Community")
-        case "donate":
-            return qsTr("Donate")
         case "pendingDevice":
             return qsTr("Connecting…")
         case "recoveryDevice":

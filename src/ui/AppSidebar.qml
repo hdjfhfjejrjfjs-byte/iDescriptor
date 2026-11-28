@@ -115,20 +115,6 @@ Rectangle {
                         selected: App.DeviceContext.currentDestination === "jailbroken"
                         onDestinationRequested: App.DeviceContext.selectJailbrokenPage()
                     }
-
-                    SidebarDestinationButton {
-                        text: qsTr("Community")
-                        iconSource: "qrc:/resources/icons/streamline_ultimate-multiple-users-network.svg"
-                        selected: App.DeviceContext.currentDestination === "community"
-                        onDestinationRequested: App.DeviceContext.selectCommunityPage()
-                    }
-
-                    SidebarDestinationButton {
-                        text: qsTr("Donate")
-                        iconSource: "qrc:/resources/icons/material-symbols_favorite.svg"
-                        selected: App.DeviceContext.currentDestination === "donate"
-                        onDestinationRequested: App.DeviceContext.selectDonatePage()
-                    }
                 }
 
                 SidebarSectionHeader {

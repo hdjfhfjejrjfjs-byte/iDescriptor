@@ -131,18 +131,6 @@ AnimatedDialog {
                 text: qsTr("Ok, Thanks!")
                 onClicked: root.close()
             }
-
-            Button {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 42
-                text: qsTr("Donate")
-                highlighted: true
-                font.bold: true
-                onClicked: {
-                    App.DeviceContext.selectDonatePage()
-                    root.close()
-                }
-            }
         }
     }
 }
