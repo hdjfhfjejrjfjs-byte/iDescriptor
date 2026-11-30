@@ -15,12 +15,9 @@ Item {
 
     readonly property bool isMacOS: Qt.platform.os === "osx" || Qt.platform.os === "darwin"
 
-    property bool loading: true
-    property string error: ""
     property bool keychainPromptPending: false
     property string email: ""
     property bool isLoggedIn: email.length > 0
-    property bool sponsorsFetched: false
 
     property string searchTerm: ""
     property bool searchLoading: false
@@ -33,13 +30,7 @@ Item {
 
 
     ListModel { id: searchResultsModel }
-    ListModel { id: sponsorModel }
     ListModel { id: appModel }
-
-    SponsorUsDialog {
-        id: sponsorUsDialog
-        anchors.centerIn: parent
-    }
 
     InstallAppPopup {
         id: installPopup
@@ -152,33 +143,10 @@ Item {
         })
     }
 
-    function clearCatalog() {
-        sponsorModel.clear()
-        appModel.clear()
-    }
-
     function addApp(obj) { appModel.append(obj) }
 
-    function addSponsor(obj) { sponsorModel.append(obj) }
-
-    function addSponsors(tierObj, label, color) {
-        if (!tierObj || !tierObj.members) return
-        for (var i = 0; i < tierObj.members.length; ++i) {
-            var m = tierObj.members[i]
-            addSponsor({
-                name: m.name || "",
-                logo: m.logo,
-                website: m.website || "",
-                tierLabel: label,
-                tierColor: color,
-                bundleId: m.bundleId,
-                description: m.description,
-                useBundleIdForIcon: m.useBundleIdForIcon || false
-            })
-        }
-    }
-
     function addDefaultApps() {
+        appModel.clear()
         addApp({ name: "Instagram", bundleId: "com.burbn.instagram", description: qsTr("Photo & Video sharing social network"), logoUrl: "" })
         addApp({ name: "Spotify", bundleId: "com.spotify.client", description: qsTr("Music streaming and podcast platform"), logoUrl: "" })
         addApp({ name: "YouTube", bundleId: "com.google.ios.youtube", description: qsTr("Video sharing and streaming platform"), logoUrl: "" })
@@ -189,47 +157,14 @@ Item {
         addApp({ name: "Reddit", bundleId: "com.reddit.Reddit", description: qsTr("Social news aggregation platform"), logoUrl: "" })
     }
 
-    function fetchSponsors() {
-        loading = true
-        error = ""
-        clearCatalog()
-
-        var xhr = new XMLHttpRequest()
-        xhr.open("GET", App.Constants.sponsorsUrl)
-        xhr.onreadystatechange = function() {
-            if (xhr.readyState !== XMLHttpRequest.DONE) return
-            if (xhr.status === 200) {
-                try {
-                    var rootObj = JSON.parse(xhr.responseText)
-                    var key = App.Helpers.pickMatchingVersionKey(rootObj)
-                    var versioned = key ? rootObj[key] : null
-                    var sponsors = versioned && versioned.sponsors ? versioned.sponsors : null
-
-                    if (sponsors) {
-                        addSponsors(sponsors.platinum, qsTr("Platinum"), "#E5E4E2")
-                        addSponsors(sponsors.gold, qsTr("Gold"), "#D4AF37")
-                        addSponsors(sponsors.silver, qsTr("Silver"), "#C0C0C0")
-                        addSponsors(sponsors.bronze, qsTr("Bronze"), "#CD7F32")
-                    }
-                } catch (e) {
-                    error = qsTr("Failed to parse sponsors JSON.")
-                }
-            } else {
-                error = qsTr("Failed to fetch sponsors.")
-            }
-
-            addDefaultApps()
-            loading = false
-        }
-        xhr.send()
-    }
-
     function openDetails(app) {
         if (!app || !app.bundleId) return
         nav.push(detailsHostComponent, { app: app })
     }
 
     Component.onCompleted: {
+        addDefaultApps()
+
         if (root.isMacOS && settingsManager.show_keychain_dialog()) {
             root.keychainPromptPending = true
             root.openKeychainDialogWhenReady()
@@ -246,11 +181,6 @@ Item {
             var s = apps.state
             if (!s) return
             email = s.email || ""
-            if (s.error && !loginDialog.visible) error = s.error
-            if (s.init && !root.sponsorsFetched) {
-                root.sponsorsFetched = true
-                fetchSponsors()
-            }
         }
 
         function onSearch_ready(searchTerm, success, res) {
@@ -427,33 +357,6 @@ Item {
                     (width - (2 * spacing)) / 3
                 )
                 readonly property real itemHeight: 110
-
-                SponsorUs {
-                  width: catalogGrid.itemWidth
-                  height: catalogGrid.itemHeight
-                  visible: sponsorModel.count === 0 && root.error.length === 0 && !root.loading
-                  onSponsorshipRequested: sponsorUsDialog.open()
-                }
-
-                Repeater {
-                    model: sponsorModel
-                    delegate: Item {
-                        width: catalogGrid.itemWidth
-                        height: catalogGrid.itemHeight
-                        SponsorItem {
-                            anchors.fill: parent
-                            name: model.name
-                            bundleId: model.bundleId
-                            logo: model.logo
-                            website:model.website
-                            tierLabel: model.tierLabel
-                            tierColor: model.tierColor
-                            description: model.description
-                            useBundleIdForIcon: model.useBundleIdForIcon
-                            onInstallRequested: function(bundleId, appName) { root.openInstallPopup(bundleId, appName, description) }
-                        }
-                    }
-                }
 
                 Repeater {
                     model: appModel
